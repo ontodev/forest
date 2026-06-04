@@ -1,24 +1,23 @@
 use crate::{cli::Cli, core::Forest};
 use anyhow::Result;
 use axum::{
-    Router,
-    extract::{Path, State},
+    Json, Router,
+    extract::{Path, Query, State},
     response::{Html, IntoResponse},
     routing::get,
 };
 use indexmap::IndexMap;
-use minijinja::context;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use tabld::model::{
     ANNOTATION_PROPERTY, CLASS, DATA_PROPERTY, DATATYPE, Graph, IndexedMemoryGraph,
-    OBJECT_PROPERTY, ONTOLOGY, OWL_TYPES,
+    OBJECT_PROPERTY, ONTOLOGY, OWL_TYPES, Object, STRING, SUBCLASSOF, TYPE,
 };
 use tokio::net::TcpListener;
 
 async fn get_root(State(forest): State<Arc<Forest<'static>>>) -> impl IntoResponse {
     tracing::info!("request root");
-    match forest.templates.get_template("test3.html") {
+    match forest.templates.get_template("page.html") {
         Ok(template) => match template.render({}) {
             Ok(result) => result.to_string(),
             Err(_) => "error".to_string(),
@@ -62,7 +61,70 @@ fn get_curies(forest: &Forest, signature: &BTreeSet<String>) -> IndexMap<String,
         .collect()
 }
 
-fn get_owl_type(forest: &Forest, graph: &IndexedMemoryGraph, iri: &str) -> impl IntoResponse {
+fn get_context(forest: &Forest, signature: &BTreeSet<String>) -> Map<String, Value> {
+    let prefixes: BTreeSet<String> = signature
+        .iter()
+        .filter_map(|iri| forest.prefix(iri))
+        .collect();
+    let prefixes: Vec<String> = ["rdf", "rdfs", "xsd", "owl"]
+        .iter()
+        .map(|p| p.to_string())
+        .filter(|p| prefixes.contains(p))
+        .chain(prefixes.clone())
+        .collect();
+    let mut context = Map::new();
+    for prefix in prefixes {
+        context.insert(
+            prefix.to_string(),
+            json!({
+                "@id": forest.prefixes.get(&prefix).unwrap(),
+                "@prefix": true,
+            }),
+        );
+    }
+    for predicate in [TYPE, SUBCLASSOF] {
+        if signature.contains(predicate) {
+            context.insert(forest.compact(predicate), json!({"@type": "@id"}));
+        }
+    }
+    context
+}
+
+fn get_search(
+    forest: &Forest,
+    graph: &IndexedMemoryGraph,
+    query_params: &IndexMap<String, String>,
+) -> impl IntoResponse {
+    let text = query_params.get("text").unwrap();
+    let matches = graph.text(text, 20);
+    let signature: BTreeSet<String> =
+        BTreeSet::from_iter(matches.iter().map(|(_, iri)| iri).cloned());
+    let labels = get_labels(forest, graph, &signature);
+    let results: Vec<Value> = matches
+        .iter()
+        // .inspect(|x| println!("{x:?}"))
+        .map(|(name, iri)| {
+            let mut label = labels.get(iri).unwrap_or(name).to_string();
+            if name != &label {
+                label = format!("{label} ({name})");
+            }
+            json!({ "id": forest.compact(iri), "label": label})
+        })
+        .collect();
+    Json(json!(results))
+}
+
+fn get_owl_type(
+    forest: &Forest,
+    graph_name: &str,
+    graph: &IndexedMemoryGraph,
+    iri: &str,
+    query_params: &IndexMap<String, String>,
+) -> impl IntoResponse {
+    if query_params.contains_key("text") {
+        return get_search(forest, graph, query_params).into_response();
+    }
+
     let owl_types: Vec<String> = OWL_TYPES
         .iter()
         .filter(|s| graph.roots(s).len() > 0)
@@ -91,21 +153,32 @@ fn get_owl_type(forest: &Forest, graph: &IndexedMemoryGraph, iri: &str) -> impl 
         }
     }
 
-    let json_graph = json!({
-      "@id": iri.to_string(),
-      "@graph": [
-        {
-          "@id": iri.to_string(),
+    let curie = forest.compact(&iri);
+    let context = json!({
+        "page": {
+            "root": "/",
+        },
+        "formats": {
+            "JSON-LD": format!("/{graph_name}/{curie}.json"),
+            "JSON-LD Pretty": format!("/{graph_name}/{curie}.pretty.json"),
+        },
+        "graph_name": graph_name,
+        "graph": {
+            "@id": iri.to_string(),
+            "@graph": [
+              {
+                "@id": iri.to_string(),
+              }
+            ],
+            "labels": labels,
+            "curies": curies,
+            "predicates": {},
+            "tree": tree,
         }
-      ],
-      "labels": labels,
-      "curies": curies,
-      "predicates": {},
-      "tree": tree,
     });
 
-    match forest.templates.get_template("test2.html") {
-        Ok(template) => match template.render(context! { graph => json_graph}) {
+    match forest.templates.get_template("tree.html") {
+        Ok(template) => match template.render(context) {
             Ok(result) => Html(result).into_response(),
             Err(err) => Html(err.to_string()).into_response(),
         },
@@ -115,53 +188,104 @@ fn get_owl_type(forest: &Forest, graph: &IndexedMemoryGraph, iri: &str) -> impl 
 
 async fn get_term(
     State(forest): State<Arc<Forest<'static>>>,
-    Path((graph, term)): Path<(String, String)>,
+    Path((graph_name, term_id)): Path<(String, String)>,
+    Query(query_params): Query<IndexMap<String, String>>,
 ) -> impl IntoResponse {
-    tracing::info!("request term {graph} {term}");
+    tracing::info!("request term {graph_name} {term_id}: {query_params:?}");
     let start = std::time::Instant::now();
 
-    let g = match forest.graphs.get(&graph) {
+    let graph = match forest.graphs.get(&graph_name) {
         Some(g) => g,
-        None => return Html(format!("No such graph {graph}")).into_response(),
+        None => return Html(format!("No such graph {graph_name}")).into_response(),
     };
 
-    let mut iri = forest.expand(&term);
+    let mut iri = forest
+        .expand(&term_id)
+        .trim_end_matches(".json")
+        .trim_end_matches(".pretty")
+        .to_string();
+    let curie = forest.compact(&iri);
 
     if iri == ONTOLOGY {
-        iri = match g.roots(ONTOLOGY).first() {
+        iri = match graph.roots(ONTOLOGY).first() {
             Some(iri) => iri.to_string(),
-            None => return Html(format!("No OWL Ontology found in {graph}")).into_response(),
+            None => return Html(format!("No OWL Ontology found in {graph_name}")).into_response(),
         }
     } else if OWL_TYPES.contains(&iri.as_str()) {
-        return get_owl_type(&forest, &g, &iri).into_response();
+        return get_owl_type(&forest, &graph_name, &graph, &iri, &query_params).into_response();
     }
 
-    let subject = match g.get(&iri) {
+    let subject = match graph.get(&iri) {
         Some(subject) => subject,
-        None => return Html(format!("No such subject {term} in graph {graph}")).into_response(),
+        None => {
+            return Html(format!("No such subject {term_id} in graph {graph_name}"))
+                .into_response();
+        }
     };
+
+    if term_id.ends_with(".json") {
+        let mut json: Map<String, Value> = Map::new();
+        let context = get_context(&forest, &subject.signature());
+        let typed = json!({"@type": "@id"});
+        json.insert("@context".to_string(), context.clone().into());
+        // json.insert("@id".to_string(), json!(curie));
+        for (predicate, objects) in subject.predicates() {
+            let objects: Vec<Value> = objects
+                .iter()
+                .map(|o| match o {
+                    Object::ID { id, .. } => {
+                        let p = forest.compact(&predicate);
+                        if context.get(&p) == Some(&typed) {
+                            json!(forest.compact(id))
+                        } else {
+                            json!({"@id": forest.compact(id)})
+                        }
+                    }
+                    Object::TypedLiteral {
+                        value, datatype, ..
+                    } => match datatype.as_str() {
+                        STRING => json!(value),
+                        _ => json!(o),
+                    },
+                    _ => json!(o),
+                })
+                .collect();
+            if objects.len() == 1 {
+                json.insert(forest.compact(&predicate), json!(objects.first().unwrap()));
+            } else {
+                json.insert(forest.compact(&predicate), json!(objects));
+            }
+        }
+        if term_id.ends_with(".pretty.json") {
+            return serde_json::to_string_pretty(&json)
+                .unwrap_or_default()
+                .into_response();
+        } else if term_id.ends_with(".json") {
+            return Json(json!(subject)).into_response();
+        }
+    }
 
     let mut map: IndexMap<String, Value> = IndexMap::new();
     for (predicate, objects) in subject.predicates() {
         map.insert(predicate, json!(objects));
     }
 
-    let mut ancestors = g.ancestors(&iri);
+    let mut ancestors = graph.ancestors(&iri);
     ancestors.push(iri.to_string());
 
     let owl_type = subject.owl_type().unwrap_or(CLASS);
 
-    let mut roots: Vec<String> = g
+    let mut roots: Vec<String> = graph
         .roots(owl_type)
         .into_iter()
         .filter(|s| ancestors.contains(s))
         .collect();
 
-    let mut children = g.children(&iri);
+    let mut children = graph.children(&iri);
 
     let owl_types: Vec<String> = OWL_TYPES
         .iter()
-        .filter(|s| g.roots(s).len() > 0)
+        .filter(|s| graph.roots(s).len() > 0)
         .map(|s| s.to_string())
         .collect();
     let mut signature = subject.signature();
@@ -169,7 +293,7 @@ async fn get_term(
     signature.extend(ancestors.clone());
     signature.extend(children.clone());
 
-    let labels = get_labels(&forest, &g, &signature);
+    let labels = get_labels(&forest, &graph, &signature);
     let curies = get_curies(&forest, &signature);
 
     roots.sort_by(|a, b| labels.get(a).cmp(&labels.get(b)));
@@ -216,7 +340,7 @@ async fn get_term(
             insert_children(branch, iri, children);
         }
     }
-    let mut inner_tree = build_tree(&g, &ancestors, &labels, &roots);
+    let mut inner_tree = build_tree(&graph, &ancestors, &labels, &roots);
     insert_children(&mut inner_tree, &iri, &children);
 
     let mut tree: Map<String, Value> = Map::new();
@@ -228,21 +352,31 @@ async fn get_term(
         }
     }
 
-    let json_graph = json!({
-      "@id": iri.to_string(),
-      "@graph": [
-        {
-          "@id": iri.to_string(),
+    let context = json!({
+        "page": {
+            "root": "/",
+        },
+        "formats": {
+            "JSON-LD": format!("/{graph_name}/{term_id}.json"),
+            "JSON-LD Pretty": format!("/{graph_name}/{term_id}.pretty.json"),
+        },
+        "graph_name": graph_name,
+        "graph": {
+            "@id": iri.to_string(),
+            "@graph": [
+              {
+                "@id": iri.to_string(),
+              }
+            ],
+            "labels": labels,
+            "curies": curies,
+            "predicates": map,
+            "tree": tree,
         }
-      ],
-      "labels": labels,
-      "curies": curies,
-      "predicates": map,
-      "tree": tree,
     });
 
-    let result = match forest.templates.get_template("test2.html") {
-        Ok(template) => match template.render(context! { graph => json_graph}) {
+    let result = match forest.templates.get_template("tree.html") {
+        Ok(template) => match template.render(context) {
             Ok(result) => Html(result).into_response(),
             Err(err) => Html(err.to_string()).into_response(),
         },
@@ -257,7 +391,7 @@ async fn get_term(
 pub async fn build_app(shared_state: Arc<Forest<'static>>) -> Router {
     Router::new()
         .route("/", get(get_root))
-        .route("/{graph}/{term}", get(get_term))
+        .route("/{graph_name}/{term_id}", get(get_term))
         .with_state(shared_state)
 }
 

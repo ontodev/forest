@@ -13,7 +13,7 @@ pub struct Forest<'a> {
 impl<'a> Forest<'a> {
     pub fn new() -> Self {
         let mut env = Environment::new();
-        let dir = "src/template/";
+        let dir = "src/templates/";
         if std::path::Path::new(&dir).is_dir() {
             env.set_loader(path_loader(dir));
         };
@@ -67,5 +67,15 @@ impl<'a> Forest<'a> {
             }
         }
         iri.to_string()
+    }
+
+    /// Compact an IRI to a CURIE, if possible.
+    pub fn prefix(&self, iri: &str) -> Option<String> {
+        for (prefix, base) in self.prefixes.iter() {
+            if iri.starts_with(base) {
+                return Some(prefix.to_string());
+            }
+        }
+        None
     }
 }

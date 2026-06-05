@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use tabld::model::{
     ANNOTATION_PROPERTY, CLASS, DATA_PROPERTY, DATATYPE, Graph, IndexedMemoryGraph,
-    OBJECT_PROPERTY, ONTOLOGY, OWL_TYPES, Object, STRING, SUBCLASSOF, TYPE,
+    OBJECT_PROPERTY, ONTOLOGY, OWL_TYPES, Object, STRING, SUBCLASSOF, Subject, TYPE,
 };
 use tokio::net::TcpListener;
 
@@ -26,39 +26,65 @@ async fn get_root(State(forest): State<Arc<Forest<'static>>>) -> impl IntoRespon
     }
 }
 
-fn get_labels(
+// Collect labels, curies, and deprecated terms.
+fn fill_signature(
     forest: &Forest,
     graph: &IndexedMemoryGraph,
     signature: &BTreeSet<String>,
-) -> IndexMap<String, String> {
-    let mut labels: IndexMap<String, String> = signature
+) -> (
+    IndexMap<String, String>,
+    IndexMap<String, String>,
+    BTreeSet<String>,
+) {
+    let subjects: IndexMap<String, Option<Subject>> = signature
         .iter()
-        .map(|id| match graph.get(&id).and_then(|s| Some(s.label())) {
-            Some(label) => (id.to_string(), label),
-            None => (id.to_string(), forest.compact(id)),
-        })
+        .map(|id| (id.to_string(), graph.get(id)))
         .collect();
-    labels.extend(
-        [
-            (ONTOLOGY, "Ontology"),
-            (CLASS, "Class"),
-            (OBJECT_PROPERTY, "Object Property"),
-            (DATA_PROPERTY, "Data Property"),
-            (ANNOTATION_PROPERTY, "Annotation Property"),
-            (DATATYPE, "Datatype"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .filter(|(k, _)| signature.contains(k)),
-    );
-    labels
-}
-
-fn get_curies(forest: &Forest, signature: &BTreeSet<String>) -> IndexMap<String, String> {
-    signature
-        .iter()
-        .map(|id| (id.to_string(), forest.compact(id)))
-        .collect()
+    let mut labels = IndexMap::new();
+    let mut deprecated_labels = IndexMap::new();
+    let mut curies = IndexMap::new();
+    let mut deprecated = BTreeSet::new();
+    for (iri, subject) in subjects {
+        let curie = forest.compact(&iri);
+        curies.insert(iri.to_string(), curie.to_string());
+        match subject {
+            Some(subject) => {
+                let mut name = subject.label();
+                if name == subject.name() {
+                    name = curie.to_string();
+                }
+                match subject.deprecated() {
+                    true => {
+                        deprecated.insert(iri.to_string());
+                        deprecated_labels.insert(iri.to_string(), name.to_string());
+                    }
+                    false => {
+                        labels.insert(iri.to_string(), name.to_string());
+                    }
+                }
+            }
+            None => {
+                labels.insert(iri.to_string(), curie.to_string());
+            }
+        }
+    }
+    labels.sort_by_cached_key(|_, v| v.to_lowercase());
+    deprecated_labels.sort_by_cached_key(|_, v| v.to_lowercase());
+    let labels = [
+        (ONTOLOGY, "Ontology"),
+        (CLASS, "Class"),
+        (OBJECT_PROPERTY, "Object Property"),
+        (DATA_PROPERTY, "Data Property"),
+        (ANNOTATION_PROPERTY, "Annotation Property"),
+        (DATATYPE, "Datatype"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .filter(|(k, _)| signature.contains(k))
+    .chain(labels)
+    .chain(deprecated_labels)
+    .collect();
+    (labels, curies, deprecated)
 }
 
 fn get_context(forest: &Forest, signature: &BTreeSet<String>) -> Map<String, Value> {
@@ -97,14 +123,11 @@ fn get_search(
 ) -> impl IntoResponse {
     let text = query_params.get("text").unwrap();
     let matches = graph.text(text, 20);
-    let signature: BTreeSet<String> =
-        BTreeSet::from_iter(matches.iter().map(|(_, iri)| iri).cloned());
-    let labels = get_labels(forest, graph, &signature);
     let results: Vec<Value> = matches
         .iter()
         // .inspect(|x| println!("{x:?}"))
         .map(|(name, iri)| {
-            let mut label = labels.get(iri).unwrap_or(name).to_string();
+            let mut label = graph.get(iri).unwrap().label().to_string();
             if name != &label {
                 label = format!("{label} ({name})");
             }
@@ -137,10 +160,14 @@ fn get_owl_type(
     signature.extend(owl_types.clone());
     signature.extend(roots.clone());
 
-    let labels = get_labels(forest, graph, &signature);
-    let curies = get_curies(forest, &signature);
+    let (labels, curies, deprecated) = fill_signature(forest, graph, &signature);
 
-    roots.sort_by(|a, b| labels.get(a).cmp(&labels.get(b)));
+    roots.sort_by(|a, b| {
+        labels
+            .get_index_of(a)
+            .unwrap_or_default()
+            .cmp(&labels.get_index_of(b).unwrap_or_default())
+    });
 
     let mut tree: Map<String, Value> = Map::new();
     for owl_type in owl_types {
@@ -172,6 +199,7 @@ fn get_owl_type(
             ],
             "labels": labels,
             "curies": curies,
+            "deprecated": deprecated,
             "predicates": {},
             "tree": tree,
         }
@@ -204,7 +232,7 @@ async fn get_term(
         .trim_end_matches(".json")
         .trim_end_matches(".pretty")
         .to_string();
-    let curie = forest.compact(&iri);
+    // let curie = forest.compact(&iri);
 
     if iri == ONTOLOGY {
         iri = match graph.roots(ONTOLOGY).first() {
@@ -293,11 +321,12 @@ async fn get_term(
     signature.extend(ancestors.clone());
     signature.extend(children.clone());
 
-    let labels = get_labels(&forest, &graph, &signature);
-    let curies = get_curies(&forest, &signature);
+    let (labels, curies, deprecated) = fill_signature(&forest, graph, &signature);
 
-    roots.sort_by(|a, b| labels.get(a).cmp(&labels.get(b)));
-    children.sort_by(|a, b| labels.get(a).cmp(&labels.get(b)));
+    let elapsed_0 = start.elapsed().as_millis() as usize;
+
+    roots.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
+    children.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
 
     // Build an ancestor tree from roots by depth-first recursion into children.
     fn build_tree(
@@ -308,7 +337,7 @@ async fn get_term(
     ) -> Map<String, Value> {
         let mut tree: Map<String, Value> = Map::new();
         let mut nodes: Vec<String> = nodes.iter().cloned().collect::<Vec<String>>();
-        nodes.sort_by(|a, b| labels.get(a).cmp(&labels.get(b)));
+        nodes.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
 
         for node in nodes.iter() {
             let cs = graph
@@ -370,11 +399,13 @@ async fn get_term(
             ],
             "labels": labels,
             "curies": curies,
+            "deprecated": deprecated,
             "predicates": map,
             "tree": tree,
         }
     });
 
+    let elapsed_1 = start.elapsed().as_millis() as usize;
     let result = match forest.templates.get_template("tree.html") {
         Ok(template) => match template.render(context) {
             Ok(result) => Html(result).into_response(),
@@ -383,8 +414,8 @@ async fn get_term(
         Err(_) => todo!(),
     };
 
-    let elapsed = start.elapsed().as_millis() as usize;
-    println!("elapsed {elapsed}ms");
+    let elapsed_2 = start.elapsed().as_millis() as usize;
+    println!("elapsed {elapsed_0}ms {elapsed_1}ms {elapsed_2}ms");
     return result;
 }
 

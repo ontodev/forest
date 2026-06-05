@@ -61,7 +61,7 @@ pub async fn process_command() {
             owl_paths,
         } => {
             println!("{prefix_path:?} {owl_paths:?}");
-            let forest = Forest::new();
+            let forest = Forest::load(prefix_path, owl_paths);
             web::serve(forest, &cli, &host, &port)
                 .await
                 .expect("Operation: 'serve' failed")

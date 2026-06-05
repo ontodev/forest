@@ -1,5 +1,8 @@
 {% set RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" %}
+{% set OWL_CLASS = "http://www.w3.org/2002/07/owl#Class" %}
 {% set OWL_RESTRICTION = "http://www.w3.org/2002/07/owl#Restriction" %}
+{% set OWL_INTERSECTION_OF = "http://www.w3.org/2002/07/owl#intersectionOf" %}
+{% set OWL_UNION_OF = "http://www.w3.org/2002/07/owl#unionOf" %}
 {% set OWL_ON_PROPERTY = "http://www.w3.org/2002/07/owl#onProperty" %}
 {% set OWL_SOME_VALUES_FROM = "http://www.w3.org/2002/07/owl#someValuesFrom" %}
 {% set OWL_ALL_VALUES_FROM = "http://www.w3.org/2002/07/owl#allValuesFrom" %}
@@ -46,8 +49,7 @@ TODO: annotations
 {%- endmacro %}
 
 {% macro logic(object) -%}
-{%- with type = object["@type"][0] if "@type" in object else
-object[RDF_TYPE][0]["@id"] -%}
+{%- with type = object["@type"][0] if "@type" in object else object[RDF_TYPE][0]["@id"] -%}
 {%- if type == OWL_RESTRICTION -%}
 {%- if OWL_ON_PROPERTY in object %}
 {{render_object(object[OWL_ON_PROPERTY][0])}}
@@ -61,6 +63,18 @@ value {{render_object(object[OWL_HAS_VALUE][0])}}
 {% else -%}
 UNKNOWN RESTRICTION {{object|pprint|safe}}
 {%- endif -%}
+{%- elif type == OWL_CLASS -%}
+{%- if OWL_INTERSECTION_OF in object %}
+({%- for item in object[OWL_INTERSECTION_OF][0]["@list"] -%}
+{{render_object(item)}}{{ ' and ' if not loop.last }}
+{%- endfor -%})
+{%- elif OWL_UNION_OF in object %}
+({%- for item in object[OWL_UNION_OF][0]["@list"] -%}
+{{render_object(item)}}{{ ' or ' if not loop.last }}
+{%- endfor -%})
+{%- else -%}
+UNKNOWN CLASS {{object|pprint|safe}}
+{%- endif -%}
 {%- else -%}
 UNKNOWN LOGIC {{object|pprint|safe}}
 {%- endif -%}
@@ -69,7 +83,13 @@ UNKNOWN LOGIC {{object|pprint|safe}}
 
 {% macro render_node(iri, children) -%}
 <li>
-  <a href="{{href(iri)|safe}}">{{graph["labels"][iri]}}</a>
+  <a href="{{href(iri)|safe}}">
+    {%- if iri in graph["deprecated"] -%}
+    <del>{{graph["labels"][iri]}}</del>
+    {%- else -%}
+    {{graph["labels"][iri]}}
+    {%- endif -%}
+  </a>
   {%- for child_iri, grandchildren in children|items %}
   <ul>
     {{render_node(child_iri, grandchildren)}}

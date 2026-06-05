@@ -1,7 +1,7 @@
 use csv::ReaderBuilder;
-use indexmap::{IndexMap, indexmap};
+use indexmap::IndexMap;
 use minijinja::{Environment, path_loader};
-use std::fs::File;
+use std::{fs::File, path::PathBuf};
 use tabld::{model::IndexedMemoryGraph, rdfxml};
 
 pub struct Forest<'a> {
@@ -11,18 +11,19 @@ pub struct Forest<'a> {
 }
 
 impl<'a> Forest<'a> {
-    pub fn new() -> Self {
+    pub fn load(prefix_path: &PathBuf, owl_paths: &Vec<PathBuf>) -> Self {
         let mut env = Environment::new();
         let dir = "src/templates/";
         if std::path::Path::new(&dir).is_dir() {
             env.set_loader(path_loader(dir));
         };
 
-        let path = "prefix.tsv";
         let mut rdr = ReaderBuilder::new()
             .has_headers(true)
             .delimiter(b'\t')
-            .from_reader(File::open(path).expect(&format!("Unable to open '{path}'")));
+            .from_reader(
+                File::open(prefix_path).expect(&format!("Unable to open '{prefix_path:?}'")),
+            );
         let mut records: Vec<(String, String)> = rdr
             .records()
             .into_iter()
@@ -33,17 +34,28 @@ impl<'a> Forest<'a> {
             .collect();
         records.sort_by(|(_, a), (_, b)| b.len().cmp(&a.len()));
 
-        let path = "ontie.owl";
-        let rdfxml_input = std::fs::read_to_string(path).expect("Read from file");
-        let graph = rdfxml::read(&rdfxml_input)
-            .expect("Read from string")
-            .into();
+        let mut graphs: IndexMap<String, IndexedMemoryGraph> = IndexMap::new();
+        for owl_path in owl_paths {
+            let rdfxml_input =
+                std::fs::read_to_string(owl_path).expect(&format!("Read from file {owl_path:?}"));
+            let name = owl_path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_end_matches(".owl")
+                .to_string();
+            graphs.insert(
+                name,
+                rdfxml::read(&rdfxml_input)
+                    .expect("Read from string")
+                    .into(),
+            );
+        }
 
         Forest {
             prefixes: records.into_iter().collect(),
-            graphs: indexmap! {
-                "ontie".to_string() => graph,
-            },
+            graphs,
             templates: env,
         }
     }

@@ -43,8 +43,23 @@ TODO STRING: {{object}}
 {%- else -%}
 TODO OTHER: {{object|pprint|safe}}
 {%- endif -%}
-{%- if "@annotation" in o -%}
-TODO: annotations
+{%- if "@annotations" in object -%}
+<ul>
+  {%- for axiom in object["@annotations"] -%}
+  {%- for predicate in axiom -%}
+  {%- if predicate != RDF_TYPE -%}
+  <li>
+    {{link(predicate)}}
+    <ul>
+      {%- for obj in axiom[predicate] %}
+      <li>{{render_object(obj)}}</li>
+      {%- endfor %}
+    </ul>
+  </li>
+  {%- endif -%}
+  {%- endfor %}
+  {%- endfor %}
+</ul>
 {%- endif -%}
 {%- endmacro %}
 

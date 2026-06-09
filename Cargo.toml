@@ -8,7 +8,6 @@ anyhow = "1.0.102"
 axum = { version = "0.8.9", features = ["macros"] }
 clap = { version = "4.6.1", features = ["derive", "env", "wrap_help"] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
-csv = "1.4.0"
 indexmap = { version = "2.14.0", features = ["serde"] }
 minijinja = { version = "2.20.0", features = ["indexmap", "json", "preserve_order"] }
 serde = { version = "1.0.228", features = ["derive"] }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(version,
-          about = "Relatable (rltbl): Connect your data!",
+          about = "Forest: Server for ontology trees",
           long_about = None)]
 pub struct Cli {
     #[command(flatten)]
@@ -20,7 +20,7 @@ pub struct Cli {
 // in the usage statement that is printed when valve is run with the option `--help`.
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run a Relatable server
+    /// Run a Forest server
     Serve {
         /// Server host address
         #[arg(long, default_value="0.0.0.0", action = ArgAction::Set)]

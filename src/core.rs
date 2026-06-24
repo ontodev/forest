@@ -1,7 +1,10 @@
 use indexmap::{IndexMap, IndexSet};
 use minijinja::{Environment, path_loader};
 use serde_json::{Map, Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 use tabld::{
     model::{
         ANNOTATION_PROPERTY, CLASS, DATA_PROPERTY, DATATYPE, Graph, IndexedMemoryGraph,
@@ -73,7 +76,7 @@ impl<'a> Forest<'a> {
     pub fn fill_signature(
         &self,
         graph: &IndexedMemoryGraph,
-        signature: &IndexSet<&String>,
+        signature: &BTreeSet<&String>,
     ) -> (
         IndexMap<String, String>,
         IndexMap<String, String>,
@@ -133,7 +136,7 @@ impl<'a> Forest<'a> {
         (labels, curies, deprecated)
     }
 
-    pub fn get_context(&self, signature: &IndexSet<&String>) -> Map<String, Value> {
+    pub fn get_context(&self, signature: &BTreeSet<&String>) -> Map<String, Value> {
         let prefixes: IndexSet<String> = signature
             .iter()
             .filter_map(|iri| self.prefixes.prefix(iri))
@@ -179,7 +182,7 @@ impl<'a> Forest<'a> {
 
         let mut roots = graph.roots(iri);
 
-        let mut signature: IndexSet<&String> = IndexSet::new();
+        let mut signature: BTreeSet<&String> = BTreeSet::new();
         signature.extend(owl_types.iter());
         signature.extend(roots.iter());
 
@@ -187,16 +190,16 @@ impl<'a> Forest<'a> {
 
         roots.sort_by(|a, b| {
             labels
-                .get_index_of(a)
+                .get_index_of(*a)
                 .unwrap_or_default()
-                .cmp(&labels.get_index_of(b).unwrap_or_default())
+                .cmp(&labels.get_index_of(*b).unwrap_or_default())
         });
 
         let mut tree: Map<String, Value> = Map::new();
         for owl_type in owl_types {
             if iri == owl_type {
                 let branch: Map<String, Value> =
-                    roots.iter().cloned().map(|s| (s, json!({}))).collect();
+                    roots.iter().map(|s| (s.to_string(), json!({}))).collect();
                 tree.insert(owl_type.to_string(), branch.into());
             } else {
                 tree.insert(owl_type.to_string(), json!({}));
@@ -224,13 +227,13 @@ impl<'a> Forest<'a> {
     fn compact_map(
         &self,
         context: &Map<String, Value>,
-        map: &IndexMap<String, Vec<Object>>,
+        map: &BTreeMap<String, BTreeSet<Object>>,
     ) -> Value {
         json!(
             map.iter()
                 .map(|(p, os)| (
                     self.prefixes.compact(p),
-                    self.compact_objects(context, p, os)
+                    self.compact_objects(context, p, &Vec::from_iter(os.iter().cloned()))
                 ))
                 .collect::<Map<String, Value>>()
         )
@@ -287,7 +290,7 @@ impl<'a> Forest<'a> {
                 })
             }
             Object::List { list, .. } => self.compact_objects(context, predicate, list),
-            Object::Map(map) => self.compact_map(context, map),
+            Object::Map { content, .. } => self.compact_map(context, content),
         };
         // TODO: Maybe include annotations
         // let annotations: Vec<Value> = object
@@ -311,7 +314,7 @@ impl<'a> Forest<'a> {
         for (predicate, objects) in subject.predicates() {
             json.insert(
                 self.prefixes.compact(&predicate),
-                self.compact_objects(&context, &predicate, &objects),
+                self.compact_objects(&context, &predicate, &Vec::from_iter(objects.into_iter())),
             );
         }
         Ok(json)
@@ -329,17 +332,18 @@ impl<'a> Forest<'a> {
         }
 
         let mut ancestors = graph.ancestors(&iri);
-        ancestors.insert(iri.to_string());
+        let i = iri.to_string();
+        ancestors.insert(&i);
 
         let owl_type = subject.owl_type().unwrap_or(CLASS);
 
-        let mut roots: Vec<String> = graph
+        let mut roots: Vec<&String> = graph
             .roots(owl_type)
             .into_iter()
             .filter(|s| ancestors.contains(s))
             .collect();
 
-        let mut children = graph.children(&iri);
+        let mut children = IndexSet::from_iter(graph.children(&iri));
 
         let owl_types: Vec<String> = OWL_TYPES
             .iter()
@@ -353,25 +357,25 @@ impl<'a> Forest<'a> {
 
         let (labels, curies, deprecated) = self.fill_signature(graph, &signature);
 
-        roots.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
-        children.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
+        roots.sort_by(|a, b| labels.get_index_of(*a).cmp(&labels.get_index_of(*b)));
+        children.sort_by(|a, b| labels.get_index_of(*a).cmp(&labels.get_index_of(*b)));
 
         // Build an ancestor tree from roots by depth-first recursion into children.
         fn build_tree(
             graph: &IndexedMemoryGraph,
-            ancestors: &IndexSet<String>,
+            ancestors: &BTreeSet<&String>,
             labels: &IndexMap<String, String>,
-            nodes: &Vec<String>,
+            nodes: &Vec<&String>,
         ) -> Map<String, Value> {
             let mut tree: Map<String, Value> = Map::new();
-            let mut nodes: Vec<String> = nodes.iter().cloned().collect::<Vec<String>>();
-            nodes.sort_by(|a, b| labels.get_index_of(a).cmp(&labels.get_index_of(b)));
+            let mut nodes: Vec<&String> = nodes.clone();
+            nodes.sort_by(|a, b| labels.get_index_of(*a).cmp(&labels.get_index_of(*b)));
 
             for node in nodes.iter() {
                 let cs = graph
                     .children(node)
                     .into_iter()
-                    .filter(|s| ancestors.contains(s))
+                    .filter(|s| ancestors.contains(*s))
                     .collect();
                 tree.insert(
                     node.to_string(),
@@ -383,14 +387,16 @@ impl<'a> Forest<'a> {
 
         // Insert children into only the first instance of IRI in the tree.
         // WARN: This relies on preserving order in the JSON Map.
-        fn insert_children(tree: &mut Map<String, Value>, iri: &str, children: &IndexSet<String>) {
+        fn insert_children(tree: &mut Map<String, Value>, iri: &str, children: &IndexSet<&String>) {
             let first_key = match tree.keys().cloned().nth(0) {
                 Some(key) => key,
                 None => return,
             };
             if first_key == iri {
-                let branch: Map<String, Value> =
-                    children.iter().cloned().map(|s| (s, json!({}))).collect();
+                let branch: Map<String, Value> = children
+                    .iter()
+                    .map(|s| (s.to_string(), json!({})))
+                    .collect();
                 tree.insert(iri.to_string(), branch.into());
             } else {
                 let branch = tree.get_mut(&first_key).unwrap().as_object_mut().unwrap();

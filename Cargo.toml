@@ -12,7 +12,7 @@ indexmap = { version = "2.14.0", features = ["serde"] }
 minijinja = { version = "2.20.0", features = ["indexmap", "json", "preserve_order"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
-tabld = { path = "../tabld" }
+tabld = { path = "../tabld.rs" }
 tokio = { version = "1.52.3", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"

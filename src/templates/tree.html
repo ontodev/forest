@@ -6,6 +6,7 @@
 {% set OWL_ON_PROPERTY = "http://www.w3.org/2002/07/owl#onProperty" %}
 {% set OWL_SOME_VALUES_FROM = "http://www.w3.org/2002/07/owl#someValuesFrom" %}
 {% set OWL_ALL_VALUES_FROM = "http://www.w3.org/2002/07/owl#allValuesFrom" %}
+{% set OWL_HAS_SELF = "http://www.w3.org/2002/07/owl#hasSelf" %}
 {% set OWL_HAS_VALUE = "http://www.w3.org/2002/07/owl#hasValue" %}
 
 {%- macro href(id) -%}
@@ -75,6 +76,8 @@ some {{render_object(object[OWL_SOME_VALUES_FROM][0])}}
 only {{render_object(object[OWL_ALL_VALUES_FROM][0])}}
 {%- elif OWL_HAS_VALUE in object %}
 value {{render_object(object[OWL_HAS_VALUE][0])}}
+{%- elif OWL_HAS_SELF in object and object[OWL_HAS_SELF][0]["@value"] == "true" %}
+self
 {% else -%}
 UNKNOWN RESTRICTION {{object|pprint|safe}}
 {%- endif -%}
@@ -119,6 +122,7 @@ UNKNOWN LOGIC {{object|pprint|safe}}
 "http://www.w3.org/2000/01/rdf-schema#label"
 ] %}
 {% set last_preds = [
+"http://www.w3.org/2002/07/owl#equivalentClass",
 "http://www.w3.org/2000/01/rdf-schema#subClassOf"
 ] %}
 {% set middle_preds = graph["predicates"] | reject("in", first_preds) | reject("in", last_preds) %}
